@@ -19,12 +19,14 @@ fi
 REQUEST_DELAY="${REQUEST_DELAY:-0.5}"
 MAX_RETRIES="${MAX_RETRIES:-3}"
 RETRY_BASE_DELAY="${RETRY_BASE_DELAY:-1}"
+RATE_LIMIT_DELAY="${RATE_LIMIT_DELAY:-60}"
 DEBUG=0
 DRY_RUN=0
 ASSUME_YES=0
 API_VERSION=""
 API_BASE=""
 API_TOKEN=""
+API_TMP=""
 RESUME_FILE="${EXPORT_DIR}/.imported_communities"
 
 # ---------------------------------------------------------------------------
@@ -33,7 +35,7 @@ RESUME_FILE="${EXPORT_DIR}/.imported_communities"
 
 usage() {
     cat <<'EOF'
-Lemmy Migrator â export and import subscribed communities
+Lemmy Migrator — export and import subscribed communities
 
 Usage:
   ./lemmy-migrator.sh export --source URL [--user NAME --password PASS | --token TOKEN]
@@ -64,10 +66,13 @@ Options:
 
 Credentials can also be supplied via SOURCE_TOKEN, SOURCE_PASSWORD,
 TARGET_TOKEN and TARGET_PASSWORD environment variables.
+
+MAX_RETRIES, RETRY_BASE_DELAY, RATE_LIMIT_DELAY and REQUEST_DELAY tune retries
+and pauses between requests.
 EOF
 }
 
-die() { echo "  â $*" >&2; exit 1; }
+die() { echo "  ✗ $*" >&2; exit 1; }
 rdelay() { sleep "$REQUEST_DELAY"; }
 
 check_deps() {
@@ -85,73 +90,109 @@ check_deps() {
 
 normalise_url() {
     local url="${1%/}"
-    [[ "$url" =~ ^https?://[^/]+$ ]] || die "Invalid instance URL: ${1}"
+    [[ "$url" =~ ^https?://[^/]+$ ]] || die "Invalid instance URL: ${1} (expected https://instance.example)"
     printf '%s' "$url"
 }
 
-curl_args() {
-    CURL_ARGS=(-sS --connect-timeout 15 --max-time 120)
+# Escapes a value for a double-quoted string in a curl config file.
+curl_quote() {
+    printf '%s' "$1" | sed 's/[\\"]/\\&/g'
 }
 
+is_success() { [[ "$API_HTTP_CODE" =~ ^2[0-9][0-9]$ ]]; }
+
+# Lemmy 0.19 reports rate limits as HTTP 400, Lemmy 1.x as HTTP 429.
+is_rate_limited() {
+    [[ "$API_HTTP_CODE" == 429 ]] || \
+        [[ "$API_HTTP_CODE" == 400 && "$API_RESPONSE" == *'"rate_limit_error"'* ]]
+}
+
+api_error() {
+    local message
+    [[ "$API_HTTP_CODE" == 000 ]] && { printf 'no response'; return; }
+    message=$(jq -r '.error // .message // "unknown error"' <<<"$API_RESPONSE" 2>/dev/null)
+    printf 'HTTP %s: %s' "$API_HTTP_CODE" "${message:-unexpected response}"
+}
+
+# Sets API_RESPONSE and API_HTTP_CODE; the code is 000 if no response arrived.
 api_request() {
-    local method="$1" url="$2" data="${3:-}" tmp headers http_code rc
+    local method="$1" url="$2" data="${3:-}" body headers config='' rc
     local attempt=0 retry_delay retry_after
+    [[ -n "$API_TMP" ]] || API_TMP=$(mktemp -d) || die "Could not create a temporary directory."
+    body="${API_TMP}/body"
+    headers="${API_TMP}/headers"
+
+    # Token and request body go through stdin to stay out of the process list.
+    [[ -n "$API_TOKEN" ]] && \
+        config+="header = \"Authorization: Bearer $(curl_quote "$API_TOKEN")\""$'\n'
+    [[ -n "$data" ]] && \
+        config+="header = \"Content-Type: application/json\""$'\n'"data-binary = \"$(curl_quote "$data")\""$'\n'
+
     while true; do
-        tmp=$(mktemp)
-        headers=$(mktemp)
-        curl_args
-        local args=("${CURL_ARGS[@]}" -D "$headers" -o "$tmp" -w '%{http_code}' -X "$method" \
-            -H 'Accept: application/json')
-        [[ -n "$API_TOKEN" ]] && args+=(-H "Authorization: Bearer ${API_TOKEN}")
-        [[ -n "$data" ]] && args+=(-H 'Content-Type: application/json' -d "$data")
-        [[ "$DEBUG" -eq 1 ]] && echo "  â ${method} ${url}" >&2
+        : >"$body"
+        : >"$headers"
+        [[ "$DEBUG" -eq 1 ]] && echo "  → ${method} ${url}" >&2
         rdelay
         rc=0
-        http_code=$(curl "${args[@]}" "$url") || rc=$?
-        API_RESPONSE=$(<"$tmp")
-        API_HTTP_CODE="${http_code:-000}"
+        API_HTTP_CODE=$(curl -sS --connect-timeout 15 --max-time 120 -D "$headers" -o "$body" \
+            -w '%{http_code}' -X "$method" -H 'Accept: application/json' -K - "$url" <<<"$config") || rc=$?
+        [[ "$rc" -eq 0 ]] || API_HTTP_CODE=000
+        API_RESPONSE=$(<"$body")
         retry_after=$(tr -d '\r' <"$headers" | sed -n 's/^[Rr]etry-[Aa]fter:[[:space:]]*//p' | tail -n 1)
-        rm -f "$tmp" "$headers"
-        [[ "$DEBUG" -eq 1 ]] && echo "  â HTTP ${API_HTTP_CODE}" >&2
+        [[ "$DEBUG" -eq 1 ]] && echo "  ← HTTP ${API_HTTP_CODE}" >&2
 
-        if [[ "$rc" -eq 0 && "$API_HTTP_CODE" != 429 && ! "$API_HTTP_CODE" =~ ^5[0-9][0-9]$ ]]; then
+        if [[ "$rc" -eq 0 && ! "$API_HTTP_CODE" =~ ^5[0-9][0-9]$ ]] && ! is_rate_limited; then
             return
         fi
-        if [[ "$attempt" -ge "$MAX_RETRIES" ]]; then
-            [[ "$rc" -eq 0 ]] && return
-            die "Request failed after $((MAX_RETRIES + 1)) attempts: ${method} ${url} (curl ${rc})"
-        fi
+        [[ "$attempt" -ge "$MAX_RETRIES" ]] && return
 
         retry_delay=$((RETRY_BASE_DELAY * (2 ** attempt)))
-        if [[ "$API_HTTP_CODE" == 429 && "$retry_after" =~ ^[0-9]+$ ]]; then
-            retry_delay="$retry_after"
+        if is_rate_limited; then
+            retry_delay="$RATE_LIMIT_DELAY"
+            [[ "$retry_after" =~ ^[0-9]+$ ]] && retry_delay="$retry_after"
         fi
         ((attempt++))
-        echo "  Retrying ${method} ${url} in ${retry_delay}s (attempt $((attempt + 1))/$((MAX_RETRIES + 1))) ..." >&2
+        echo "  Retrying ${method} ${url} in ${retry_delay}s ($(api_error), attempt $((attempt + 1))/$((MAX_RETRIES + 1))) ..." >&2
         sleep "$retry_delay"
     done
 }
 
 require_success() {
-    local context="$1"
-    if [[ "$API_HTTP_CODE" -lt 200 || "$API_HTTP_CODE" -gt 299 ]]; then
-        local message
-        message=$(jq -r '.error // .message // .' <<<"$API_RESPONSE" 2>/dev/null || printf '%s' "$API_RESPONSE")
-        die "${context} failed (HTTP ${API_HTTP_CODE}): ${message}"
-    fi
+    is_success || die "${1} failed ($(api_error))"
 }
 
 detect_api() {
-    local instance="$1"
+    local instance="$1" v4_error version
     api_request GET "${instance}/api/v4/site"
-    if [[ "$API_HTTP_CODE" -ge 200 && "$API_HTTP_CODE" -le 299 ]]; then
+    if is_success && jq -e '.version' <<<"$API_RESPONSE" >/dev/null 2>&1; then
         API_VERSION=4
     else
+        v4_error=$(api_error)
         api_request GET "${instance}/api/v3/site"
         require_success "API detection"
+        version=$(jq -r '.version // empty' <<<"$API_RESPONSE" 2>/dev/null)
+        [[ -n "$version" ]] || die "${instance} does not look like a Lemmy instance."
+        # Lemmy 1.x still answers API v3, but always with an empty subscription list.
+        [[ "$version" == 0.* ]] || \
+            die "${instance} runs Lemmy ${version}, but its API v4 is unavailable (${v4_error})."
         API_VERSION=3
     fi
     API_BASE="${instance}/api/v${API_VERSION}"
+}
+
+# Lemmy ignores invalid tokens on public endpoints, so check the account explicitly.
+# Leaves the followed communities of the account in API_RESPONSE.
+fetch_account() {
+    local path=site filter='.my_user'
+    [[ "$API_VERSION" -eq 4 ]] && { path=account; filter='.'; }
+    api_request GET "${API_BASE}/${path}"
+    if [[ "$API_VERSION" -eq 4 && "$API_HTTP_CODE" =~ ^40[013]$ ]] && ! is_rate_limited; then
+        die "The instance did not accept the token ($(api_error)). Is it expired or from another instance?"
+    fi
+    require_success "Fetching the account"
+    API_RESPONSE=$(jq -c "$filter" <<<"$API_RESPONSE" 2>/dev/null)
+    [[ -n "$API_RESPONSE" && "$API_RESPONSE" != null ]] || \
+        die "The instance did not accept the token. Is it expired or from another instance?"
 }
 
 login() {
@@ -170,12 +211,14 @@ login() {
     local path
     [[ "$API_VERSION" -eq 4 ]] && path="account/auth/login" || path="user/login"
     api_request POST "${API_BASE}/${path}" \
-        "$(jq -nc --arg user "$username" --arg pass "$password" \
-            '{username_or_email:$user,password:$pass}')"
+        "$(LOGIN_PASSWORD="$password" jq -nc --arg user "$username" \
+            '{username_or_email:$user,password:env.LOGIN_PASSWORD}')"
+    [[ "$API_RESPONSE" == *'"missing_totp_token"'* ]] && \
+        die "This account uses two-factor authentication. Use --token instead."
     require_success "Login"
     API_TOKEN=$(jq -r '.jwt // empty' <<<"$API_RESPONSE")
-    [[ -n "$API_TOKEN" ]] || die "Login response did not contain a token. Is 2FA enabled?"
-    echo "  â Login successful."
+    [[ -n "$API_TOKEN" ]] || die "Login response did not contain a token."
+    echo "  ✓ Login successful."
 }
 
 community_host() {
@@ -226,6 +269,11 @@ validate_runtime_options() {
         die "MAX_RETRIES must be a non-negative integer."
     [[ "$RETRY_BASE_DELAY" =~ ^[0-9]+$ ]] || \
         die "RETRY_BASE_DELAY must be a non-negative integer."
+    [[ "$RATE_LIMIT_DELAY" =~ ^[0-9]+$ ]] || \
+        die "RATE_LIMIT_DELAY must be a non-negative integer."
+    # Force base 10, otherwise bash reads values such as 08 as octal.
+    MAX_RETRIES=$((10#$MAX_RETRIES))
+    RETRY_BASE_DELAY=$((10#$RETRY_BASE_DELAY))
 }
 
 # ---------------------------------------------------------------------------
@@ -241,84 +289,21 @@ do_export() {
     echo ""
     echo "Fetching subscribed communities ..."
 
-    local all='[]' page=1 cursor='' seen_cursors='' items next count backup_count fresh
-    if [[ "$API_VERSION" -eq 3 ]]; then
-        # Lemmy 0.19 provides the canonical follow URLs directly in its settings
-        # backup. This also works on private instances and has no pagination cap.
-        api_request GET "${API_BASE}/user/export_settings"
-        if [[ "$API_HTTP_CODE" -ge 200 && "$API_HTTP_CODE" -le 299 ]] && \
-            jq -e '.followed_communities | type == "array"' <<<"$API_RESPONSE" >/dev/null 2>&1; then
-            backup_count=$(jq '.followed_communities | length' <<<"$API_RESPONSE")
-            all=$(jq -c --arg source "$source" '
-                [.followed_communities[] as $ap_id
-                 | ($ap_id | capture("^https?://(?<host>[^/]+)/c/(?<name>[^/?#]+)$")?) as $parts
-                 | select($parts != null)
-                 | {community: {
-                     name: $parts.name,
-                     title: $parts.name,
-                     actor_id: $ap_id,
-                     nsfw: false,
-                     local: ($ap_id | startswith($source + "/"))
-                   }}]' <<<"$API_RESPONSE")
-            count=$(jq 'length' <<<"$all")
-            [[ "$count" -eq "$backup_count" ]] || \
-                die "The settings backup contained an invalid community URL."
-        else
-            # Compatibility fallback for Lemmy releases without settings backup.
-            all='[]'
-            while true; do
-                api_request GET "${API_BASE}/community/list?type_=Subscribed&limit=50&page=${page}"
-                require_success "Fetching communities"
-                jq -e '.communities | type == "array"' <<<"$API_RESPONSE" >/dev/null 2>&1 || \
-                    die "Fetching communities returned an incomplete pagination response."
-                items=$(jq '.communities' <<<"$API_RESPONSE")
-                count=$(jq 'length' <<<"$items")
-                fresh=$(jq -cn --argjson a "$all" --argjson b "$items" '
-                    ($a | map(.community.actor_id // .community.ap_id)) as $old
-                    | [$b[] | select(((.community.actor_id // .community.ap_id) as $id
-                        | ($old | index($id)) | not))]')
-                if [[ "$(jq 'length' <<<"$fresh")" -eq 0 ]]; then
-                    die "Fetching communities returned a repeated page."
-                fi
-                all=$(jq -cn --argjson a "$all" --argjson b "$fresh" '$a + $b')
-                [[ "$count" -lt 50 ]] && break
-                ((page++))
-            done
-        fi
-    else
-        while true; do
-            local url="${API_BASE}/community/list?type_=subscribed&limit=50"
-            [[ -n "$cursor" ]] && url+="&page_cursor=$(jq -rn --arg v "$cursor" '$v|@uri')"
-            api_request GET "$url"
-            require_success "Fetching communities"
-            jq -e '(.items | type == "array") and has("next_page") and
-                ((.next_page == null) or (.next_page | type == "string"))' \
-                <<<"$API_RESPONSE" >/dev/null 2>&1 || \
-                die "Fetching communities returned an incomplete pagination response."
-            items=$(jq '.items' <<<"$API_RESPONSE")
-            next=$(jq -r '.next_page // empty' <<<"$API_RESPONSE")
-            count=$(jq 'length' <<<"$items")
-            all=$(jq -cn --argjson a "$all" --argjson b "$items" '$a + $b')
-            [[ "$count" -eq 0 ]] && break
-            [[ -z "$next" ]] && break
-            if grep -qxF "$next" <<<"$seen_cursors"; then
-                die "Fetching communities returned a repeated page cursor."
-            fi
-            seen_cursors+="${next}"$'\n'
-            cursor="$next"
-        done
-    fi
+    # The account lists every subscription in one response, including NSFW and
+    # pending ones that the paginated community list can leave out.
+    fetch_account
+    jq -e '.follows | type == "array"' <<<"$API_RESPONSE" >/dev/null 2>&1 || \
+        die "The instance returned no subscription list."
 
-    local exported_at output output_file output_tmp
+    local exported_at output output_file output_tmp count
     exported_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-    output=$(jq -cn --arg format 'lemmy-migrator' --argjson version 1 \
-        --arg exported_at "$exported_at" --arg source "$source" --argjson api "$API_VERSION" \
-        --argjson views "$all" '
+    output=$(jq -c --arg format 'lemmy-migrator' --argjson version 1 \
+        --arg exported_at "$exported_at" --arg source "$source" --argjson api "$API_VERSION" '
         {format:$format,format_version:$version,exported_at:$exported_at,
          source_instance:$source,source_api_version:$api,
-         communities: [$views[] | (.community // {}) | {
+         communities: [.follows[] | (.community // {}) | {
            name, title, ap_id:(.ap_id // .actor_id), nsfw, local
-         }] | sort_by(.ap_id)}')
+         }] | unique_by(.ap_id)}' <<<"$API_RESPONSE")
     jq -e '.communities | all(.name and .ap_id)' <<<"$output" >/dev/null || \
         die "The instance returned incomplete community data."
     output_file="${EXPORT_DIR}/communities.json"
@@ -328,7 +313,7 @@ do_export() {
         die "Could not write export atomically: ${output_file}"
     fi
     count=$(jq '.communities | length' <<<"$output")
-    echo "  â ${count} subscriptions saved to ${output_file}"
+    echo "  ✓ ${count} subscriptions saved to ${output_file}"
 }
 
 # ---------------------------------------------------------------------------
@@ -340,17 +325,28 @@ resolve_community() {
     query=$(jq -rn --arg v "$ap_id" '$v|@uri')
     url="${API_BASE}/resolve_object?q=${query}"
     api_request GET "$url"
-    if [[ "$API_HTTP_CODE" -lt 200 || "$API_HTTP_CODE" -gt 299 ]]; then
+    if ! is_success && ! is_rate_limited && [[ "$API_HTTP_CODE" != 000 ]]; then
         query=$(jq -rn --arg v "$handle" '$v|@uri')
         api_request GET "${API_BASE}/resolve_object?q=${query}"
     fi
-    [[ "$API_HTTP_CODE" -ge 200 && "$API_HTTP_CODE" -le 299 ]] || return 1
+    is_success || return 1
     if [[ "$API_VERSION" -eq 4 ]]; then
         RESOLVED_ID=$(jq -r 'select(.type_ == "community") | .community.id // empty' <<<"$API_RESPONSE")
     else
         RESOLVED_ID=$(jq -r '.community.community.id // empty' <<<"$API_RESPONSE")
     fi
     [[ -n "$RESOLVED_ID" ]]
+}
+
+# Ends the import when continuing would only turn every remaining entry into a failure.
+# Uses the counter "unreachable" of do_import.
+stop_if_blocked() {
+    is_rate_limited && \
+        die "${target} still enforces its rate limit. Re-run the same command later to resume."
+    [[ "$API_HTTP_CODE" == 000 ]] || { unreachable=0; return; }
+    ((unreachable++))
+    [[ "$unreachable" -lt 3 ]] || \
+        die "${target} does not respond. Re-run the same command later to resume."
 }
 
 do_import() {
@@ -363,6 +359,7 @@ do_import() {
     echo "=== Lemmy subscription import ==="
     echo ""
     login "$target" "$username" "$password" "$token"
+    fetch_account
     RESUME_FILE="${EXPORT_DIR}/.imported_communities"
     local total
     total=$(jq '.communities | length' "$file")
@@ -376,34 +373,38 @@ do_import() {
     fi
 
     [[ "$DRY_RUN" -eq 1 ]] || prepare_resume_state "$target"
-    local index=0 imported=0 skipped=0 failed=0 item ap_id handle payload
+    local index=0 imported=0 skipped=0 failed=0 unreachable=0 item ap_id handle payload
     while IFS= read -r item; do
         ((index++))
         ap_id=$(jq -r '.ap_id' <<<"$item")
-        handle=$(community_handle "$item") || { echo "[${index}/${total}] â Invalid entry"; ((failed++)); continue; }
+        handle=$(community_handle "$item") || { echo "[${index}/${total}] ✗ Invalid entry"; ((failed++)); continue; }
         if [[ -f "$RESUME_FILE" ]] && grep -qxF "$(resume_key "$target" "$ap_id")" "$RESUME_FILE"; then
-            echo "[${index}/${total}] â© Skipped (already imported): ${handle}"
+            echo "[${index}/${total}] ↩ Skipped (already imported): ${handle}"
             ((skipped++)); continue
         fi
         printf '[%s/%s] Resolving %s ... ' "$index" "$total" "$handle"
         if ! resolve_community "$ap_id" "$handle"; then
-            echo "â not found"
-            ((failed++)); continue
+            if is_success; then echo "✗ not a community"; else echo "✗ not found ($(api_error))"; fi
+            ((failed++))
+            stop_if_blocked
+            continue
         fi
+        unreachable=0
         if [[ "$DRY_RUN" -eq 1 ]]; then
-            echo "â community ID ${RESOLVED_ID} (dry run)"
+            echo "✓ community ID ${RESOLVED_ID} (dry run)"
             ((imported++)); continue
         fi
         payload=$(jq -nc --argjson id "$RESOLVED_ID" '{community_id:$id,follow:true}')
         api_request POST "${API_BASE}/community/follow" "$payload"
-        if [[ "$API_HTTP_CODE" -ge 200 && "$API_HTTP_CODE" -le 299 ]]; then
-            echo "â subscribed"
+        if is_success; then
+            echo "✓ subscribed"
             resume_key "$target" "$ap_id" >>"$RESUME_FILE"
             printf '\n' >>"$RESUME_FILE"
             ((imported++))
         else
-            echo "â HTTP ${API_HTTP_CODE}: $(jq -r '.error // .message // "unknown error"' <<<"$API_RESPONSE" 2>/dev/null)"
+            echo "✗ $(api_error)"
             ((failed++))
+            stop_if_blocked
         fi
     done < <(jq -c '.communities[]' "$file")
 
@@ -452,14 +453,17 @@ main() {
 
     validate_runtime_options
     check_deps
+    if [[ -n "$source" ]]; then source=$(normalise_url "$source") || exit 1; fi
+    if [[ -n "$target" ]]; then target=$(normalise_url "$target") || exit 1; fi
+    trap '[[ -z "$API_TMP" ]] || rm -rf "$API_TMP"' EXIT
     case "$command" in
         export)
             [[ -n "$source" ]] || die "--source is required."
-            do_export "$(normalise_url "$source")" "$username" "${password:-${source_password:-}}" "${token:-${source_token:-}}"
+            do_export "$source" "$username" "${password:-${source_password:-}}" "${token:-${source_token:-}}"
             ;;
         import)
             [[ -n "$target" ]] || die "--target is required."
-            do_import "$(normalise_url "$target")" "$username" "${password:-${target_password:-}}" "${token:-${target_token:-}}"
+            do_import "$target" "$username" "${password:-${target_password:-}}" "${token:-${target_token:-}}"
             ;;
         full)
             [[ -n "$source" && -n "$target" ]] || die "--source and --target are required."
@@ -467,9 +471,9 @@ main() {
                 die "Provide --source-token or source username and password."
             [[ -n "$target_token" || ( -n "$target_user" && -n "$target_password" ) ]] || \
                 die "Provide --target-token or target username and password."
-            do_export "$(normalise_url "$source")" "$source_user" "$source_password" "$source_token"
+            do_export "$source" "$source_user" "$source_password" "$source_token"
             API_TOKEN=''; API_VERSION=''; API_BASE=''
-            do_import "$(normalise_url "$target")" "$target_user" "$target_password" "$target_token"
+            do_import "$target" "$target_user" "$target_password" "$target_token"
             ;;
     esac
 }

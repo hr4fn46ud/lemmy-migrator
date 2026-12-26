@@ -8,7 +8,7 @@ This script was initially created for my own purpose and is in no way officially
 
 ## Features
 
-- Exports all subscribed communities with their canonical ActivityPub IDs
+- Exports all subscribed communities, including NSFW and pending ones, with their canonical ActivityPub IDs
 - Resolves remote communities on the target instance and subscribes to them
 - Supports Lemmy 0.19 (API v3) and Lemmy 1.x (API v4), including migrations between versions
 - Resume support: interrupted imports pick up where they left off
@@ -57,7 +57,7 @@ chmod +x lemmy-migrator.sh
 
 ## Authentication
 
-The script supports username/password login and existing Lemmy JWT/Bearer tokens. Environment variables are recommended because command-line arguments may be stored in your shell history or briefly appear in the process list:
+The script supports username/password login and existing Lemmy JWT/Bearer tokens. Environment variables are recommended because command-line arguments may be stored in your shell history or appear in the process list. The script itself passes passwords and tokens on to `curl` without exposing them there:
 
 ```bash
 SOURCE_PASSWORD='...' ./lemmy-migrator.sh export \
@@ -142,7 +142,7 @@ Every successfully subscribed community is tracked with its target instance in `
 ```text
 [1/42] Resolving !technology@lemmy.world ... ✓ subscribed
 [2/42] ↩ Skipped (already imported): !linux@lemmy.ml
-[3/42] Resolving !example@offline.example ... ✗ not found
+[3/42] Resolving !example@offline.example ... ✗ not found (HTTP 400: couldnt_find_object)
 ```
 
 To deliberately start over, remove the target's lines from the resume file (or remove the whole file). Following a community more than once does not create duplicate subscriptions, but the additional requests may trigger rate limits. On first use, an older unscoped resume file is automatically associated with the current target.
@@ -159,12 +159,16 @@ MAX_RETRIES=5 RETRY_BASE_DELAY=2 \
   ./lemmy-migrator.sh import --target https://new-instance.example --token 'eyJ...'
 ```
 
-`MAX_RETRIES` is the number of retries after the initial request (default: `3`). `RETRY_BASE_DELAY` controls the initial exponential-backoff delay in seconds (default: `1`). A numeric `Retry-After` header takes precedence for HTTP 429 responses.
+`MAX_RETRIES` is the number of retries after the initial request (default: `3`). `RETRY_BASE_DELAY` controls the initial exponential-backoff delay in seconds (default: `1`).
+
+When an instance enforces its rate limit, the script waits `RATE_LIMIT_DELAY` seconds (default: `60`) before each retry, unless the response contains a numeric `Retry-After` header. If the limit persists, or the target stops responding, the import ends early and can be resumed later with the same command.
 
 ## Known Limitations
 
 - The target instance must be able and allowed to federate with each community's home instance.
 - A remote instance that is offline can prevent a community from being resolved during import. Re-running the import later will retry failed entries.
+- Communities that were deleted or removed on the source instance are not exported.
+- Lemmy 1.x requires its API v4. Its API v3 compatibility layer does not return subscriptions.
 - Pending subscriptions to private or manually approving communities may still require approval by their moderators.
 - Two-factor login is not performed by the script; use an existing token instead.
 
